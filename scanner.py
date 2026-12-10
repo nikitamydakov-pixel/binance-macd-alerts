@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""BingX MACD 15m: immediate Telegram alerts with charts."""
+"""BingX MACD 15m — fresh Telegram alerts with charts."""
 
 from __future__ import annotations
 
@@ -27,9 +27,9 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter
 
 
-# ========================================
+# ==========================================
 # НАСТРОЙКИ
-# ========================================
+# ==========================================
 
 API_URL = "https://open-api.bingx.com"
 
@@ -43,6 +43,9 @@ MACD_SLOW = 26
 MACD_SIGNAL = 9
 
 EXTREMA_MIN_RATIO = 1.5
+
+# Максимальный возраст сигнала
+MAX_SIGNAL_AGE_MINUTES = 10
 
 KLINE_LIMIT = 1000
 MIN_CANDLES = 100
@@ -72,14 +75,14 @@ STATE_PATH = Path(
     )
 )
 
-HTTP_TIMEOUT = 25
+HTTP_TIMEOUT = 20
 
 LOG = logging.getLogger("bingx-macd")
 
 
-# ========================================
+# ==========================================
 # СТРУКТУРЫ ДАННЫХ
-# ========================================
+# ==========================================
 
 @dataclass(frozen=True)
 class Candle:
@@ -95,9 +98,7 @@ class Extremes:
     macd_abs: float
     hist_abs: float
     ratio: float
-    macd_index: int
-    hist_index: int
-    previous_cross_index: int
+    previous_cross: int
 
 
 @dataclass(frozen=True)
@@ -114,25 +115,23 @@ class Alert:
     direction: str
     close_ms: int
 
-    previous_macd: float
-    current_macd: float
+    old_macd: float
+    new_macd: float
 
     extremes: Extremes
-    previous_cross_ms: int
-
     levels: Levels
-    chart_candles: tuple[Candle, ...]
+
+    candles: tuple[Candle, ...]
 
     @property
-    def key(self) -> str:
-
+    def key(self):
         return (
             f"{self.symbol}|15m|{self.close_ms}"
         )
 
-    def caption(self) -> str:
+    def caption(self):
 
-        mark = (
+        icon = (
             "🟢" if self.direction == "LONG"
             else "🔴"
         )
@@ -151,45 +150,42 @@ class Alert:
             })
         )
 
-        e = self.extremes
-
         return (
-            f"{mark} {self.direction} | "
+            f"{icon} {self.direction} | "
             f"{self.symbol} | 15m\n"
-            f"MACD(12,26,9): "
-            f"{self.previous_macd:.8g} "
-            f"→ {self.current_macd:.8g}\n"
-            f"Пересечение: "
-            f"{utc_time(self.close_ms)}\n"
+            f"Свеча закрылась: "
+            f"{format_time(self.close_ms)}\n"
+            f"MACD: {self.old_macd:.8g} "
+            f"→ {self.new_macd:.8g}\n"
             f"Экстремум |MACD|: "
-            f"{e.macd_abs:.8g}\n"
+            f"{self.extremes.macd_abs:.8g}\n"
             f"Экстремум |Histogram|: "
-            f"{e.hist_abs:.8g}\n"
-            f"Соотношение: {e.ratio:.2f}x\n"
-            f"ВХОД: {price_text(self.levels.entry)}\n"
-            f"ТЕЙК: {price_text(self.levels.take)}\n"
-            f"СТОП: {price_text(self.levels.stop)}\n"
-            f"R:R = 1:{REWARD_RISK_RATIO:g}\n"
-            f"Уровни расчётные, ордеров нет.\n"
+            f"{self.extremes.hist_abs:.8g}\n"
+            f"Соотношение экстремумов: "
+            f"{self.extremes.ratio:.2f}×\n"
+            f"ВХОД: {price_str(self.levels.entry)}\n"
+            f"ТЕЙК: {price_str(self.levels.take)}\n"
+            f"СТОП: {price_str(self.levels.stop)}\n"
+            "Уровни справочные, ордера не выставляются.\n"
             f"График: {link}"
         )
 
 
-# ========================================
-# ОГРАНИЧИТЕЛЬ ЗАПРОСОВ
-# ========================================
+# ==========================================
+# ОГРАНИЧЕНИЕ ЗАПРОСОВ
+# ==========================================
 
 class RateLimiter:
 
-    def __init__(self, rps: float):
+    def __init__(self, rps):
 
-        if not 0 < rps <= 10:
+        if not (0 < rps <= 10):
             raise ValueError(
-                "Invalid requests per second"
+                "Invalid BingX request rate"
             )
 
-        self.lock = threading.Lock()
         self.step = 1 / rps
+        self.lock = threading.Lock()
 
         self.next_at = 0.0
         self.blocked_until = 0.0
@@ -200,18 +196,20 @@ class RateLimiter:
 
             now = time.monotonic()
 
-            start = max(
+            deadline = max(
                 now,
                 self.next_at,
                 self.blocked_until
             )
 
-            self.next_at = start + self.step
+            self.next_at = (
+                deadline + self.step
+            )
 
-        if start > now:
-            time.sleep(start - now)
+        if deadline > now:
+            time.sleep(deadline - now)
 
-    def cooldown(self, seconds: float):
+    def cooldown(self, seconds):
 
         with self.lock:
 
@@ -229,24 +227,29 @@ class RateLimiter:
 LIMITER = RateLimiter(RPS)
 
 
-# ========================================
-# HTTP И BINGX API
-# ========================================
+class ExpiredSignal(Exception):
+    """Сигнал устарел до отправки."""
+
+
+# ==========================================
+# HTTP ЗАПРОСЫ
+# ==========================================
 
 def request_json(
-    url: str,
+    url,
     *,
-    bingx: bool = False,
-    data: bytes | None = None,
-    headers: dict | None = None
-) -> dict:
+    bingx=False,
+    body=None,
+    headers=None,
+    deadline_ms=None
+):
 
-    hdrs = {
+    hdr = {
         "Accept": "application/json",
-        "User-Agent": "bingx-macd-chart/2.0"
+        "User-Agent": "bingx-macd-15m-fresh/1.0"
     }
 
-    hdrs.update(headers or {})
+    hdr.update(headers or {})
 
     safe_url = (
         "Telegram API"
@@ -254,18 +257,28 @@ def request_json(
         else url.split("?", 1)[0]
     )
 
-    for attempt in range(5):
+    for attempt in range(4):
+
+        # Если сигнал устарел, больше
+        # не пытаемся его отправлять
+        if (
+            deadline_ms is not None
+            and time.time() * 1000 > deadline_ms
+        ):
+            raise ExpiredSignal(
+                "Signal expired before Telegram request"
+            )
 
         if bingx:
             LIMITER.wait()
 
-        req = urllib.request.Request(
+        request = urllib.request.Request(
             url,
-            data=data,
-            headers=hdrs,
+            data=body,
+            headers=hdr,
             method=(
                 "POST"
-                if data is not None
+                if body is not None
                 else "GET"
             )
         )
@@ -273,7 +286,7 @@ def request_json(
         try:
 
             with urllib.request.urlopen(
-                req,
+                request,
                 timeout=HTTP_TIMEOUT
             ) as response:
 
@@ -294,18 +307,18 @@ def request_json(
                         "100500",
                         "109500"
                     }
-                    and attempt < 4
+                    and attempt < 3
                 ):
 
                     delay = min(
-                        60,
+                        45,
                         5 * 2 ** attempt
                     )
 
                     LIMITER.cooldown(delay)
 
                     LOG.warning(
-                        "BingX code %s, cooldown %ss",
+                        "BingX code %s: cooldown %ss",
                         code,
                         delay
                     )
@@ -313,66 +326,93 @@ def request_json(
                     continue
 
                 raise RuntimeError(
-                    f"BingX code {code}: "
+                    f"BingX API {code}: "
                     f"{result.get('msg', '')}"
                 )
 
             return result
 
-        except urllib.error.HTTPError as exc:
+        except urllib.error.HTTPError as error:
+
+            status = error.code
 
             if (
-                exc.code in {
+                status in {
                     429, 500, 502, 503, 504
                 }
-                and attempt < 4
+                and attempt < 3
             ):
 
-                delay = min(
-                    60,
-                    5 * 2 ** attempt
+                retry_after = error.headers.get(
+                    "Retry-After"
                 )
+
+                try:
+                    delay = min(
+                        60,
+                        max(1, float(retry_after))
+                    )
+
+                except (
+                    TypeError,
+                    ValueError
+                ):
+                    delay = min(
+                        45,
+                        2 ** (attempt + 1)
+                    )
 
                 if bingx:
                     LIMITER.cooldown(delay)
                 else:
                     time.sleep(delay)
 
+                LOG.warning(
+                    "HTTP %s at %s: retry in %.1fs",
+                    status,
+                    safe_url,
+                    delay
+                )
+
                 continue
 
-            detail = exc.read(200).decode(
+            message = error.read(200).decode(
                 "utf-8",
                 "replace"
             )
 
             raise RuntimeError(
-                f"HTTP {exc.code} "
-                f"at {safe_url}: {detail}"
-            ) from exc
+                f"HTTP {status} at "
+                f"{safe_url}: {message}"
+            ) from error
 
         except (
             urllib.error.URLError,
             TimeoutError,
             json.JSONDecodeError
-        ) as exc:
+        ) as error:
 
-            if attempt == 4:
+            if attempt == 3:
                 raise RuntimeError(
-                    f"Network error: {exc}"
-                ) from exc
+                    f"Network error at "
+                    f"{safe_url}: {error}"
+                ) from error
 
             time.sleep(
-                min(12, 2 ** attempt)
+                min(
+                    8,
+                    2 ** (attempt + 1)
+                )
             )
 
     raise RuntimeError(
-        f"Too many retries at {safe_url}"
+        "Request attempts exhausted"
     )
 
 
 def bingx_get(
-    path: str,
-    params: dict | None = None
+    path,
+    params=None
 ):
 
     url = API_URL + path
@@ -386,31 +426,35 @@ def bingx_get(
     ).get("data")
 
 
-def get_server_ms() -> int:
+# ==========================================
+# ВРЕМЯ СЕРВЕРА BINGX
+# ==========================================
 
-    data = bingx_get(
+def get_server_ms():
+
+    value = bingx_get(
         "/openApi/swap/v2/server/time"
     )
 
     if (
-        isinstance(data, dict)
-        and data.get("serverTime") is not None
+        isinstance(value, dict)
+        and value.get("serverTime") is not None
     ):
-        return int(data["serverTime"])
+        return int(value["serverTime"])
 
-    if isinstance(data, (int, str)):
-        return int(data)
+    if isinstance(value, (str, int)):
+        return int(value)
 
     raise RuntimeError(
         "Unexpected BingX server time"
     )
 
 
-# ========================================
-# МОНЕТЫ С ОБОРОТОМ ОТ 1 МЛН USDT
-# ========================================
+# ==========================================
+# ФИЛЬТР ОБОРОТА ОТ 1 МЛН USDT
+# ==========================================
 
-def get_liquid_symbols() -> tuple[list[str], int]:
+def get_liquid_symbols():
 
     contracts = bingx_get(
         "/openApi/swap/v2/quote/contracts"
@@ -421,28 +465,28 @@ def get_liquid_symbols() -> tuple[list[str], int]:
         or not contracts
     ):
         raise RuntimeError(
-            "Invalid BingX contracts response"
+            "Invalid BingX contracts list"
         )
 
     active = {
-        c["symbol"]
-        for c in contracts
+        item["symbol"]
+        for item in contracts
         if (
-            isinstance(c, dict)
-            and str(c.get("status")) == "1"
-            and c.get("currency") == "USDT"
+            isinstance(item, dict)
+            and str(item.get("status")) == "1"
+            and item.get("currency") == "USDT"
             and str(
-                c.get("symbol", "")
+                item.get("symbol", "")
             ).endswith("-USDT")
             and not str(
-                c.get("symbol", "")
+                item.get("symbol", "")
             ).startswith("NCS")
         )
     }
 
     if not active:
         raise RuntimeError(
-            "No active USDT perpetuals"
+            "No active BingX USDT perpetuals"
         )
 
     tickers = bingx_get(
@@ -457,29 +501,28 @@ def get_liquid_symbols() -> tuple[list[str], int]:
         or not tickers
     ):
         raise RuntimeError(
-            "Invalid BingX tickers"
+            "Invalid BingX 24-hour tickers"
         )
 
     eligible = set()
 
-    for ticker in tickers:
+    for item in tickers:
 
-        if not isinstance(ticker, dict):
+        if not isinstance(item, dict):
             continue
 
-        if ticker.get("symbol") not in active:
+        if item.get("symbol") not in active:
             continue
 
         try:
-
             turnover = float(
-                ticker["quoteVolume"]
+                item["quoteVolume"]
             )
 
         except (
+            TypeError,
             KeyError,
-            ValueError,
-            TypeError
+            ValueError
         ):
             continue
 
@@ -487,17 +530,15 @@ def get_liquid_symbols() -> tuple[list[str], int]:
             math.isfinite(turnover)
             and turnover >= MIN_TURNOVER_24H_USDT
         ):
-
-            eligible.add(ticker["symbol"])
+            eligible.add(item["symbol"])
 
     if not eligible:
         raise RuntimeError(
-            "No symbols passed turnover filter"
+            "No instruments satisfy minimum turnover"
         )
 
     LOG.info(
-        "BingX eligible >= %.0f USDT/24h: %d/%d",
-        MIN_TURNOVER_24H_USDT,
+        "BingX turnover >= 1M USDT: %d / %d",
         len(eligible),
         len(active)
     )
@@ -505,45 +546,36 @@ def get_liquid_symbols() -> tuple[list[str], int]:
     return sorted(eligible), len(active)
 
 
-# ========================================
+# ==========================================
 # MACD (12, 26, 9)
-# ========================================
+# ==========================================
 
 def ema(
-    values: list[float],
-    period: int
-) -> list[float]:
+    values,
+    period
+):
 
     if not values:
         return []
 
     alpha = 2 / (period + 1)
 
-    output = [values[0]]
+    result = [values[0]]
 
     for value in values[1:]:
 
-        output.append(
+        result.append(
             alpha * value
-            + (1 - alpha) * output[-1]
+            + (1 - alpha) * result[-1]
         )
 
-    return output
+    return result
 
 
-def calculate_macd(
-    closes: list[float]
-) -> tuple[list[float], list[float]]:
+def calculate_macd(closes):
 
-    fast = ema(
-        closes,
-        MACD_FAST
-    )
-
-    slow = ema(
-        closes,
-        MACD_SLOW
-    )
+    fast = ema(closes, MACD_FAST)
+    slow = ema(closes, MACD_SLOW)
 
     line = [
         a - b
@@ -559,9 +591,9 @@ def calculate_macd(
 
 
 def cross_direction(
-    before: float,
-    after: float
-) -> str | None:
+    before,
+    after
+):
 
     if before <= 0 < after:
         return "LONG"
@@ -572,39 +604,37 @@ def cross_direction(
     return None
 
 
-# ========================================
+# ==========================================
 # ФИЛЬТР ЭКСТРЕМУМОВ MACD
-# ========================================
+# ==========================================
 
 def find_extrema(
-    line: list[float],
-    signal: list[float],
-    index: int,
-    candles: list[Candle]
-) -> Extremes | None:
+    line,
+    signal,
+    index,
+    candles
+):
 
+    # Находим предыдущее пересечение
     previous = None
 
-    # Находим предыдущее пересечение нуля
     for j in range(
         index - 1,
         WARMUP_INDEX,
         -1
     ):
 
-        direction = cross_direction(
+        if cross_direction(
             line[j - 1],
             line[j]
-        )
-
-        if direction:
+        ):
             previous = j
             break
 
     if previous is None:
         return None
 
-    # Проверяем отсутствие пропусков свечей
+    # Проверяем пропуски свечей
     for j in range(
         previous,
         index + 1
@@ -617,74 +647,69 @@ def find_extrema(
         ):
             return None
 
-    # Сравниваем два независимых экстремума
-    # от предыдущего пересечения до текущего
-    segment = range(
+    # Участок между двумя пересечениями
+    # Предыдущее включаем,
+    # текущее исключаем
+    leg = range(
         previous,
         index
     )
 
-    macd_index = max(
-        segment,
+    # Экстремум модуля MACD
+    macd_j = max(
+        leg,
         key=lambda j: abs(line[j])
     )
 
-    hist_index = max(
-        segment,
+    # Экстремум модуля гистограммы
+    hist_j = max(
+        leg,
         key=lambda j: abs(
             line[j] - signal[j]
         )
     )
 
-    macd_abs = abs(
-        line[macd_index]
+    m = abs(
+        line[macd_j]
     )
 
-    hist_abs = abs(
-        line[hist_index]
-        - signal[hist_index]
+    h = abs(
+        line[hist_j] - signal[hist_j]
     )
 
     if not all(
-        map(
-            math.isfinite,
-            (macd_abs, hist_abs)
-        )
+        map(math.isfinite, (m, h))
     ):
         return None
 
-    if hist_abs <= 0:
+    if h <= 0:
         return None
 
-    ratio = (
-        macd_abs / hist_abs
-    )
+    ratio = m / h
 
     if ratio < EXTREMA_MIN_RATIO:
         return None
 
     return Extremes(
-        macd_abs,
-        hist_abs,
+        m,
+        h,
         ratio,
-        macd_index,
-        hist_index,
         previous
     )
 
 
-# ========================================
-# СВЕЧИ BINGX
-# ========================================
+# ==========================================
+# ОБРАБОТКА СВЕЧЕЙ BINGX
+# ==========================================
 
 def parse_candles(
-    raw: list,
-    server_ms: int
-) -> list[Candle]:
+    raw,
+    server_ms
+):
 
     if not isinstance(raw, list):
         raise ValueError(
-            "Invalid BingX candle list"
+            "Invalid BingX kline response"
         )
 
     parsed = {}
@@ -697,7 +722,7 @@ def parse_candles(
 
                 stamp = next(
                     (
-                        row.get(k)
+                        row[k]
                         for k in (
                             "time",
                             "openTime",
@@ -708,7 +733,7 @@ def parse_candles(
                     None
                 )
 
-                c = Candle(
+                candle = Candle(
                     int(stamp),
                     float(row["open"]),
                     float(row["high"]),
@@ -721,7 +746,7 @@ def parse_candles(
                 and len(row) >= 5
             ):
 
-                c = Candle(
+                candle = Candle(
                     int(row[0]),
                     float(row[1]),
                     float(row[2]),
@@ -731,14 +756,14 @@ def parse_candles(
 
             else:
                 raise ValueError(
-                    "Unsupported OHLC format"
+                    "Unsupported candle format"
                 )
 
         except (
-            ValueError,
+            KeyError,
             TypeError,
-            KeyError
-        ) as exc:
+            ValueError
+        ) as error:
 
             shape = (
                 sorted(row)
@@ -747,41 +772,49 @@ def parse_candles(
             )
 
             raise ValueError(
-                f"Malformed BingX kline: {shape}"
-            ) from exc
+                f"Malformed BingX candle: {shape}"
+            ) from error
 
-        if c.start % PERIOD_MS:
+        if candle.start % PERIOD_MS:
             raise ValueError(
-                "Unaligned 15m candle"
+                "Misaligned 15m candle"
             )
+
+        values = (
+            candle.open,
+            candle.high,
+            candle.low,
+            candle.close
+        )
 
         if not all(
             math.isfinite(v) and v > 0
-            for v in (
-                c.open,
-                c.high,
-                c.low,
-                c.close
-            )
+            for v in values
         ):
             raise ValueError(
-                "Invalid OHLC price"
+                "Invalid OHLC"
             )
 
         if (
-            c.low > min(c.open, c.close)
-            or c.high < max(c.open, c.close)
+            candle.low > min(
+                candle.open,
+                candle.close
+            )
+            or candle.high < max(
+                candle.open,
+                candle.close
+            )
         ):
             raise ValueError(
-                "Invalid candle high/low"
+                "Inconsistent candle high/low"
             )
 
         # Только закрытые свечи
         if (
-            c.start + PERIOD_MS
+            candle.start + PERIOD_MS
             <= server_ms - CLOSE_GRACE_MS
         ):
-            parsed[c.start] = c
+            parsed[candle.start] = candle
 
     return sorted(
         parsed.values(),
@@ -789,7 +822,11 @@ def parse_candles(
     )
 
 
-def utc_time(ms: int) -> str:
+# ==========================================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ==========================================
+
+def format_time(ms):
 
     return dt.datetime.fromtimestamp(
         ms / 1000,
@@ -797,18 +834,7 @@ def utc_time(ms: int) -> str:
     ).strftime("%d.%m %H:%M UTC")
 
 
-def closed_boundary(
-    server_ms: int
-) -> int:
-
-    return (
-        (server_ms - CLOSE_GRACE_MS)
-        // PERIOD_MS
-        * PERIOD_MS
-    )
-
-
-def price_text(value: float) -> str:
+def price_str(value):
 
     if value >= 100:
         return f"{value:,.2f}"
@@ -825,19 +851,46 @@ def price_text(value: float) -> str:
     return f"{value:.8g}"
 
 
-# ========================================
+def closed_boundary(server_ms):
+
+    return (
+        (server_ms - CLOSE_GRACE_MS)
+        // PERIOD_MS
+        * PERIOD_MS
+    )
+
+
+# ==========================================
+# ПРОВЕРКА АКТУАЛЬНОСТИ СИГНАЛА
+# ==========================================
+
+def signal_age_minutes(close_ms):
+
+    return (
+        time.time() * 1000 - close_ms
+    ) / 60_000
+
+
+def is_stale(close_ms):
+
+    age = signal_age_minutes(close_ms)
+
+    # Сигнал старше 10 минут
+    # или некорректное будущее время
+    return (
+        age < -1
+        or age > MAX_SIGNAL_AGE_MINUTES
+    )
+
+
+# ==========================================
 # УРОВНИ ВХОДА, ТЕЙКА И СТОПА
-# ========================================
+# ==========================================
 
 def make_levels(
-    candles: tuple[Candle, ...],
-    direction: str
-) -> Levels:
-
-    if not candles:
-        raise ValueError(
-            "No candles for levels"
-        )
+    candles,
+    direction
+):
 
     entry = candles[-1].close
 
@@ -924,7 +977,7 @@ def make_levels(
         )
     ):
         raise ValueError(
-            "Invalid trading levels"
+            "Invalid entry/TP/SL"
         )
 
     return Levels(
@@ -934,14 +987,14 @@ def make_levels(
     )
 
 
-# ========================================
+# ==========================================
 # СКАНИРОВАНИЕ МОНЕТЫ
-# ========================================
+# ==========================================
 
 def scan_symbol(
-    symbol: str,
-    server_ms: int,
-    last_ms: int | None
+    symbol,
+    server_ms,
+    last_ms
 ):
 
     raw = bingx_get(
@@ -961,123 +1014,110 @@ def scan_symbol(
     if len(candles) < MIN_CANDLES:
         return [], None, "young"
 
-    line, signal = calculate_macd(
-        [c.close for c in candles]
-    )
-
     newest = (
         candles[-1].start + PERIOD_MS
     )
 
-    # Первый запуск только синхронизирует монету
+    # Первая проверка:
+    # только создание контрольной точки
     if last_ms is None:
         return [], newest, "bootstrapped"
 
-    alerts = []
+    if newest <= last_ms:
+        return [], newest, "unchanged"
 
-    for i in range(
-        WARMUP_INDEX + 1,
-        len(candles)
+    # НОВОЕ:
+    # Если последняя свеча уже устарела,
+    # не анализируем её для уведомления
+    if is_stale(newest):
+
+        LOG.info(
+            "Stale candle %s: %.1f minutes",
+            symbol,
+            signal_age_minutes(newest)
+        )
+
+        return [], newest, "stale"
+
+    closes = [
+        c.close for c in candles
+    ]
+
+    line, signal = calculate_macd(closes)
+
+    # Рассматриваем только самую последнюю
+    # закрытую свечу, не старую историю
+    i = len(candles) - 1
+
+    if i <= WARMUP_INDEX:
+        return [], newest, "no-history"
+
+    if (
+        candles[i].start
+        - candles[i - 1].start
+        != PERIOD_MS
     ):
+        return [], newest, "no-contiguous-bars"
 
-        bar_close = (
-            candles[i].start + PERIOD_MS
-        )
+    direction = cross_direction(
+        line[i - 1],
+        line[i]
+    )
 
-        if bar_close <= last_ms:
-            continue
+    if direction is None:
+        return [], newest, "no-cross"
 
-        if (
-            candles[i].start
-            - candles[i - 1].start
-            != PERIOD_MS
-        ):
-            continue
+    # Проверяем прежний фильтр экстремумов
+    extremes = find_extrema(
+        line,
+        signal,
+        i,
+        candles
+    )
 
-        direction = cross_direction(
-            line[i - 1],
-            line[i]
-        )
+    if extremes is None:
+        return [], newest, "filtered"
 
-        if direction is None:
-            continue
+    chart_candles = tuple(
+        candles[
+            max(
+                0,
+                i + 1 - CHART_BARS
+            ):
+            i + 1
+        ]
+    )
 
-        extremes = find_extrema(
-            line,
-            signal,
-            i,
-            candles
-        )
+    levels = make_levels(
+        chart_candles,
+        direction
+    )
 
-        if extremes is None:
-            continue
+    alert = Alert(
+        symbol=symbol,
+        direction=direction,
+        close_ms=newest,
+        old_macd=line[i - 1],
+        new_macd=line[i],
+        extremes=extremes,
+        levels=levels,
+        candles=chart_candles
+    )
 
-        chart_candles = tuple(
-            candles[
-                max(
-                    0,
-                    i + 1 - CHART_BARS
-                ):
-                i + 1
-            ]
-        )
-
-        levels = make_levels(
-            chart_candles,
-            direction
-        )
-
-        alerts.append(
-            Alert(
-                symbol=symbol,
-                direction=direction,
-                close_ms=bar_close,
-                previous_macd=line[i - 1],
-                current_macd=line[i],
-                extremes=extremes,
-                previous_cross_ms=(
-                    candles[
-                        extremes.previous_cross_index
-                    ].start + PERIOD_MS
-                ),
-                levels=levels,
-                chart_candles=chart_candles
-            )
-        )
-
-    return alerts, newest, "ok"
+    return [alert], newest, "signal"
 
 
-# ========================================
-# РИСОВАНИЕ PNG-ГРАФИКА
-# ========================================
+# ==========================================
+# СОЗДАНИЕ PNG-ГРАФИКА
+# ==========================================
 
-def render_chart(
-    alert: Alert
-) -> bytes:
+def render_chart(alert):
 
-    bars = alert.chart_candles
-
-    if not bars:
-        raise ValueError(
-            "No candles to plot"
-        )
-
-    entry = alert.levels.entry
-    take = alert.levels.take
-    stop = alert.levels.stop
-
-    green = "#009f25"
-    red = "#fa2020"
-
-    colors = {
-        "entry": "#19b5fe",
-        "take": "#00cc55",
-        "stop": "#ff3333"
-    }
+    bars = alert.candles
+    levels = alert.levels
 
     fig = Figure(
-        figsize=(14.5, 8.5),
+        figsize=(14, 8),
         dpi=110,
         facecolor="#000000"
     )
@@ -1085,133 +1125,126 @@ def render_chart(
     FigureCanvasAgg(fig)
 
     ax = fig.add_axes(
-        [0.055, 0.13, 0.82, 0.75],
+        [0.06, 0.13, 0.79, 0.75],
         facecolor="#000000"
     )
 
-    last_price = bars[-1].close
-
-    # Свечной график
+    # Свечи
     for i, c in enumerate(bars):
 
         color = (
-            green
+            "#00a82e"
             if c.close >= c.open
-            else red
+            else "#f52222"
         )
 
         ax.vlines(
             i,
             c.low,
             c.high,
-            colors=color,
-            linewidth=1.1,
+            color=color,
+            lw=1.0,
             zorder=2
         )
 
-        low_body = min(
-            c.open,
-            c.close
-        )
-
-        body_height = max(
+        height = max(
             abs(c.close - c.open),
-            max(
-                last_price * 0.00003,
-                1e-12
-            )
+            c.close * 0.00003
         )
 
         ax.add_patch(
             Rectangle(
-                (i - 0.34, low_body),
-                0.68,
-                body_height,
+                (
+                    i - 0.35,
+                    min(c.open, c.close)
+                ),
+                0.70,
+                height,
                 facecolor=color,
                 edgecolor=color,
-                linewidth=0.3,
                 zorder=3
             )
         )
 
-    # Линии ENTRY / TAKE / STOP
-    x_end = len(bars) + 16
+    # Уровни входа, тейка, стопа
+    for price, label, color in (
 
-    for y, label, color in (
         (
-            take,
+            levels.take,
             "ТЕЙК",
-            colors["take"]
+            "#16c75e"
         ),
+
         (
-            entry,
+            levels.entry,
             "ВХОД",
-            colors["entry"]
+            "#21baff"
         ),
+
         (
-            stop,
+            levels.stop,
             "СТОП",
-            colors["stop"]
+            "#ff3636"
         )
+
     ):
 
         ax.axhline(
-            y,
+            price,
             color=color,
             linewidth=2.8,
-            alpha=0.98,
             zorder=1
         )
 
         ax.text(
-            len(bars) + 1.3,
-            y,
-            f"{label}  {price_text(y)}",
+            len(bars) + 1,
+            price,
+            f"{label} {price_str(price)}",
             color=color,
-            fontsize=11,
-            fontweight="bold",
             va="center",
             ha="left",
+            fontsize=10,
+            fontweight="bold",
             bbox={
-                "facecolor": "#000000",
+                "facecolor": "black",
                 "edgecolor": "none",
-                "alpha": 0.82,
-                "pad": 1.8
-            },
-            zorder=5
+                "alpha": 0.85
+            }
         )
 
     ax.scatter(
         len(bars) - 1,
-        last_price,
-        s=30,
+        bars[-1].close,
+        s=22,
         color="white",
-        zorder=6
+        zorder=5
     )
 
-    y_min = min(
-        [c.low for c in bars]
-        + [take, entry, stop]
-    )
+    prices = [
+        v
+        for c in bars
+        for v in (c.low, c.high)
+    ] + [
+        levels.entry,
+        levels.take,
+        levels.stop
+    ]
 
-    y_max = max(
-        [c.high for c in bars]
-        + [take, entry, stop]
-    )
-
-    pad = max(
-        (y_max - y_min) * 0.10,
-        last_price * 0.002
+    margin = max(
+        (
+            max(prices) - min(prices)
+        ) * 0.10,
+        levels.entry * 0.002
     )
 
     ax.set_ylim(
-        y_min - pad,
-        y_max + pad
+        min(prices) - margin,
+        max(prices) + margin
     )
 
     ax.set_xlim(
-        -1.5,
-        x_end
+        -2,
+        len(bars) + 18
     )
 
     ax.yaxis.tick_right()
@@ -1219,16 +1252,15 @@ def render_chart(
     ax.yaxis.set_major_formatter(
         FuncFormatter(
             lambda value, _:
-            price_text(value)
+            price_str(value)
         )
     )
 
     ax.tick_params(
         axis="y",
-        colors="#d9d9d9",
+        colors="#dddddd",
         labelsize=10,
-        length=0,
-        pad=10
+        length=0
     )
 
     ax.tick_params(
@@ -1243,22 +1275,20 @@ def render_chart(
     ax.set_title(
         f"{alert.symbol.replace('-', '')} "
         f"15m · {alert.direction} "
-        f"(цена сигнала "
-        f"${price_text(entry)})",
+        f"(вход ${price_str(levels.entry)})",
         color="white",
-        fontsize=20,
-        pad=24
+        fontsize=19,
+        pad=20
     )
 
     fig.text(
-        0.49,
-        0.055,
-        f"{utc_time(alert.close_ms)} "
-        f"• Entry = close сигнальной свечи "
-        f"• Стоп: {STOP_LOOKBACK_BARS} свечей "
-        f"• R:R {REWARD_RISK_RATIO}:1 "
-        f"• Без EMA",
-        color="#c0c0c0",
+        0.48,
+        0.045,
+        f"{format_time(alert.close_ms)} "
+        f"· SL: {STOP_LOOKBACK_BARS} свечей "
+        f"· R:R 1:{REWARD_RISK_RATIO:g} "
+        f"· Без EMA",
+        color="#cccccc",
         ha="center",
         fontsize=10
     )
@@ -1268,30 +1298,28 @@ def render_chart(
     fig.savefig(
         output,
         format="png",
-        facecolor="#000000",
-        dpi=110
+        dpi=110,
+        facecolor="#000000"
     )
 
     return output.getvalue()
 
 
-# ========================================
-# TELEGRAM: ОТПРАВКА ФОТО
-# ========================================
+# ==========================================
+# ОТПРАВКА ФОТО В TELEGRAM
+# ==========================================
 
 def telegram_send_photo(
-    token: str,
-    chat_id: str,
-    alert: Alert
+    token,
+    chat_id,
+    alert
 ):
 
+    # Проверяем свежесть перед созданием PNG
+    if is_stale(alert.close_ms):
+        return False
+
     png = render_chart(alert)
-
-    if len(png) > 9_000_000:
-        raise RuntimeError(
-            "Generated PNG exceeds 9 MB"
-        )
-
     caption = alert.caption()
 
     if (
@@ -1303,14 +1331,23 @@ def telegram_send_photo(
             "Telegram caption too long"
         )
 
+    if len(png) > 9_000_000:
+        raise RuntimeError(
+            "Generated PNG too large"
+        )
+
+    # Проверяем свежесть повторно
+    if is_stale(alert.close_ms):
+        return False
+
     boundary = (
-        "----BingXChart"
+        "----BingxChart"
         + uuid.uuid4().hex
     )
 
     parts = []
 
-    for name, value in (
+    for key, value in (
         ("chat_id", chat_id),
         ("caption", caption)
     ):
@@ -1319,7 +1356,7 @@ def telegram_send_photo(
             (
                 f"--{boundary}\r\n"
                 "Content-Disposition: form-data; "
-                f'name="{name}"\r\n\r\n'
+                f'name="{key}"\r\n\r\n'
                 f"{value}\r\n"
             ).encode("utf-8")
         )
@@ -1328,8 +1365,7 @@ def telegram_send_photo(
         (
             f"--{boundary}\r\n"
             "Content-Disposition: form-data; "
-            'name="photo"; '
-            'filename="macd_entry_tp_sl.png"\r\n'
+            'name="photo"; filename="macd.png"\r\n'
             "Content-Type: image/png\r\n\r\n"
         ).encode("utf-8")
     )
@@ -1341,59 +1377,46 @@ def telegram_send_photo(
         ).encode("ascii")
     ])
 
-    result = request_json(
-        f"https://api.telegram.org/bot"
-        f"{token}/sendPhoto",
-        data=b"".join(parts),
-        headers={
-            "Content-Type":
-            f"multipart/form-data; "
-            f"boundary={boundary}"
-        }
-    )
+    try:
 
-    if not result.get("ok"):
-        raise RuntimeError(
-            "Telegram sendPhoto failed: "
-            + result.get(
-                "description",
-                "unknown error"
+        result = request_json(
+            f"https://api.telegram.org/bot"
+            f"{token}/sendPhoto",
+            body=b"".join(parts),
+            headers={
+                "Content-Type":
+                f"multipart/form-data; "
+                f"boundary={boundary}"
+            },
+            deadline_ms=(
+                alert.close_ms
+                + MAX_SIGNAL_AGE_MINUTES * 60_000
             )
         )
 
+    except ExpiredSignal:
 
-def telegram_send_text(
-    token: str,
-    chat_id: str,
-    message: str
-):
+        LOG.info(
+            "Signal expired during retry: %s",
+            alert.key
+        )
 
-    payload = json.dumps({
-        "chat_id": chat_id,
-        "text": message
-    }).encode("utf-8")
-
-    result = request_json(
-        f"https://api.telegram.org/bot"
-        f"{token}/sendMessage",
-        data=payload,
-        headers={
-            "Content-Type":
-            "application/json"
-        }
-    )
+        return False
 
     if not result.get("ok"):
         raise RuntimeError(
-            "Telegram sendMessage failed"
+            f"Telegram sendPhoto failed: "
+            f"{result.get('description', '')}"
         )
 
+    return True
 
-# ========================================
+
+# ==========================================
 # СОХРАНЕНИЕ СОСТОЯНИЯ
-# ========================================
+# ==========================================
 
-def load_state() -> dict:
+def load_state():
 
     if not STATE_PATH.exists():
 
@@ -1419,33 +1442,35 @@ def load_state() -> dict:
         )
     ):
         raise RuntimeError(
-            "Invalid BingX state"
+            "Invalid BingX state.json"
         )
 
-    if "sent" not in state:
-        state["sent"] = {}
+    state.setdefault(
+        "sent",
+        {}
+    )
 
     if not isinstance(
         state["sent"],
         dict
     ):
         raise RuntimeError(
-            "Invalid sent dictionary"
+            "Invalid sent signals checkpoint"
         )
 
     return state
 
 
-def save_state(state: dict):
+def save_state(state):
 
     STATE_PATH.parent.mkdir(
         parents=True,
         exist_ok=True
     )
 
-    tmp = STATE_PATH.with_suffix(".tmp")
+    temp = STATE_PATH.with_suffix(".tmp")
 
-    tmp.write_text(
+    temp.write_text(
         json.dumps(
             state,
             ensure_ascii=False,
@@ -1454,13 +1479,12 @@ def save_state(state: dict):
         encoding="utf-8"
     )
 
-    tmp.replace(STATE_PATH)
+    temp.replace(STATE_PATH)
 
 
-# ========================================
+# ==========================================
 # ОСНОВНОЙ ПРОЦЕСС
-# НЕМЕДЛЕННАЯ ОТПРАВКА СИГНАЛОВ
-# ========================================
+# ==========================================
 
 def main():
 
@@ -1494,10 +1518,7 @@ def main():
         )
 
     state = load_state()
-
-    old_last = dict(
-        state["last"]
-    )
+    old_last = dict(state["last"])
 
     server_ms = get_server_ms()
 
@@ -1505,17 +1526,17 @@ def main():
 
     eligible = set(symbols)
 
-    # Сохраняем состояние активных монет 15m
     state["last"] = {
-        key: ms
-        for key, ms in old_last.items()
+        key: value
+        for key, value in old_last.items()
         if (
             key.endswith("|15m")
             and key.partition("|")[0] in eligible
         )
     }
 
-    # Храним отправленные сигналы 30 дней
+    # Сохраняем историю отправленных
+    # уведомлений за последние 30 дней
     cutoff = (
         server_ms
         - 30 * 24 * 3600 * 1000
@@ -1531,44 +1552,26 @@ def main():
 
     save_state(state)
 
-    # Служебное сообщение при первом запуске
-    if not any(
-        key.endswith("|15m")
-        for key in old_last
-    ):
-
-        telegram_send_text(
-            token,
-            chat_id,
-            (
-                "✅ BingX MACD запущен.\n"
-                f"Монет: {len(symbols)}/{total}\n"
-                "Таймфрейм: 15m\n"
-                "Сигналы отправляются сразу "
-                "после обнаружения с PNG-графиком, "
-                "входом, тейком и стопом."
-            )
-        )
-
-    errors = []
-    telegram_errors = 0
-    jobs = {}
-
     skipped = 0
     bootstrapped = 0
-    young = 0
-    delivered = 0
+    stale = 0
+    filtered = 0
     found = 0
+    delivered = 0
+
+    api_errors = 0
+    telegram_errors = 0
+
+    jobs = {}
 
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=WORKERS
     ) as pool:
 
-        # Параллельно проверяем монеты
+        # Параллельное сканирование монет
         for symbol in symbols:
 
             key = f"{symbol}|15m"
-
             previous = old_last.get(key)
 
             if (
@@ -1577,7 +1580,6 @@ def main():
                     server_ms
                 )
             ):
-
                 skipped += 1
                 continue
 
@@ -1590,15 +1592,13 @@ def main():
 
             jobs[future] = key
 
-        # =====================================
-        # ОБРАБАТЫВАЕМ МОНЕТЫ ПО ГОТОВНОСТИ
-        # =====================================
-
-        for count, future in enumerate(
+        # Сразу обрабатываем результаты
+        # по мере готовности каждой монеты
+        for index, future in enumerate(
             concurrent.futures.as_completed(
                 jobs
             ),
-            1
+            start=1
         ):
 
             key = jobs[future]
@@ -1609,16 +1609,14 @@ def main():
                     future.result()
                 )
 
-            except Exception as exc:
+            except Exception as error:
 
-                errors.append(
-                    (key, str(exc))
-                )
+                api_errors += 1
 
                 LOG.error(
                     "BingX scan failed %s: %s",
                     key,
-                    exc
+                    error
                 )
 
                 continue
@@ -1627,69 +1625,91 @@ def main():
                 status == "bootstrapped"
             )
 
-            young += (
-                status == "young"
+            stale += (
+                status == "stale"
+            )
+
+            filtered += (
+                status == "filtered"
             )
 
             found += len(batch)
 
-            batch.sort(
-                key=lambda alert: alert.close_ms
-            )
+            failed = False
 
-            send_failed = False
-
-            # =================================
-            # СРАЗУ ОТПРАВЛЯЕМ НАЙДЕННЫЕ СИГНАЛЫ
-            # =================================
+            # ==================================
+            # НЕМЕДЛЕННАЯ ОТПРАВКА СИГНАЛОВ
+            # ==================================
 
             for alert in batch:
 
-                # Не отправляем повторно
+                # Защита от повторов
                 if alert.key in sent:
+                    continue
+
+                # Не отправляем старые сигналы
+                if is_stale(alert.close_ms):
+
+                    stale += 1
+
+                    LOG.info(
+                        "Skipped stale %s: %.1f min",
+                        alert.key,
+                        signal_age_minutes(
+                            alert.close_ms
+                        )
+                    )
+
                     continue
 
                 try:
 
-                    telegram_send_photo(
+                    actually_sent = telegram_send_photo(
                         token,
                         chat_id,
                         alert
                     )
 
-                    # Сразу запоминаем сигнал
-                    sent[alert.key] = alert.close_ms
-
-                    save_state(state)
-
-                    delivered += 1
-
-                    LOG.info(
-                        "Telegram photo sent: %s",
-                        alert.key
-                    )
-
-                except Exception as exc:
-
-                    errors.append(
-                        (key, f"Telegram: {exc}")
-                    )
+                except Exception as error:
 
                     telegram_errors += 1
+                    failed = True
 
                     LOG.error(
                         "Telegram delivery failed %s: %s",
                         alert.key,
-                        exc
+                        error
                     )
 
-                    send_failed = True
                     break
 
-            # Обновляем контрольную точку монеты
-            # только при успешной отправке
+                if not actually_sent:
+
+                    stale += 1
+
+                    LOG.info(
+                        "Skipped expired signal: %s",
+                        alert.key
+                    )
+
+                    continue
+
+                # Сохраняем отправленный сигнал
+                sent[alert.key] = alert.close_ms
+
+                save_state(state)
+
+                delivered += 1
+
+                LOG.info(
+                    "Telegram photo sent immediately: %s",
+                    alert.key
+                )
+
+            # Обновляем контрольную точку
+            # только при успешной обработке
             if (
-                not send_failed
+                not failed
                 and newest is not None
             ):
 
@@ -1697,17 +1717,16 @@ def main():
 
                 save_state(state)
 
-            if count % 50 == 0:
+            if index % 50 == 0:
 
                 LOG.info(
-                    "Checked %d/%d instruments; "
-                    "photos sent=%d",
-                    count,
+                    "Processed %d/%d; photos=%d",
+                    index,
                     len(jobs),
                     delivered
                 )
 
-    # Финальное сохранение состояния
+    # Финальное сохранение
     state["updated_utc"] = (
         dt.datetime.now(
             dt.timezone.utc
@@ -1719,43 +1738,38 @@ def main():
     LOG.info(
         "BingX 15m: eligible=%d/%d "
         "checked=%d skipped=%d "
-        "bootstrapped=%d young=%d "
-        "found=%d delivered=%d errors=%d",
+        "bootstrap=%d filtered=%d "
+        "stale=%d found=%d delivered=%d "
+        "api_errors=%d telegram_errors=%d",
         len(symbols),
         total,
         len(jobs),
         skipped,
         bootstrapped,
-        young,
+        filtered,
+        stale,
         found,
         delivered,
-        len(errors)
+        api_errors,
+        telegram_errors
     )
 
-    if errors:
-
-        LOG.warning(
-            "Some instruments failed. "
-            "Their checkpoints were not advanced."
+    if (
+        telegram_errors
+        or (
+            jobs
+            and api_errors > max(
+                10,
+                len(jobs) // 5
+            )
         )
+    ):
 
-        if (
-            telegram_errors
-            or (
-                jobs
-                and len(errors) > max(
-                    10,
-                    len(jobs) // 5
-                )
-            )
-        ):
-
-            raise RuntimeError(
-                "BingX scanning or Telegram "
-                "delivery incomplete: "
-                f"{len(errors)} errors, "
-                f"{telegram_errors} Telegram failures"
-            )
+        raise RuntimeError(
+            f"Scanner incomplete: "
+            f"{api_errors} API errors, "
+            f"{telegram_errors} Telegram errors"
+        )
 
 
 if __name__ == "__main__":
