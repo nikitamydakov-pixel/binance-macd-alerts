@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""BingX MACD 15m — fresh Telegram alerts with charts."""
+"""BingX MACD 15m Telegram scanner — 30-minute signals."""
 
 from __future__ import annotations
 
@@ -44,8 +44,8 @@ MACD_SIGNAL = 9
 
 EXTREMA_MIN_RATIO = 1.5
 
-# Максимальный возраст сигнала
-MAX_SIGNAL_AGE_MINUTES = 10
+# Сигнал действителен 30 минут
+MAX_SIGNAL_AGE_MINUTES = 30
 
 KLINE_LIMIT = 1000
 MIN_CANDLES = 100
@@ -125,9 +125,7 @@ class Alert:
 
     @property
     def key(self):
-        return (
-            f"{self.symbol}|15m|{self.close_ms}"
-        )
+        return f"{self.symbol}|15m|{self.close_ms}"
 
     def caption(self):
 
@@ -246,7 +244,7 @@ def request_json(
 
     hdr = {
         "Accept": "application/json",
-        "User-Agent": "bingx-macd-15m-fresh/1.0"
+        "User-Agent": "bingx-macd-15m-30min/1.0"
     }
 
     hdr.update(headers or {})
@@ -259,8 +257,6 @@ def request_json(
 
     for attempt in range(4):
 
-        # Если сигнал устарел, больше
-        # не пытаемся его отправлять
         if (
             deadline_ms is not None
             and time.time() * 1000 > deadline_ms
@@ -615,9 +611,9 @@ def find_extrema(
     candles
 ):
 
-    # Находим предыдущее пересечение
     previous = None
 
+    # Предыдущее пересечение нуля
     for j in range(
         index - 1,
         WARMUP_INDEX,
@@ -647,21 +643,20 @@ def find_extrema(
         ):
             return None
 
-    # Участок между двумя пересечениями
-    # Предыдущее включаем,
-    # текущее исключаем
+    # Участок между пересечениями
+    # Предыдущая свеча включается,
+    # текущая исключается
+
     leg = range(
         previous,
         index
     )
 
-    # Экстремум модуля MACD
     macd_j = max(
         leg,
         key=lambda j: abs(line[j])
     )
 
-    # Экстремум модуля гистограммы
     hist_j = max(
         leg,
         key=lambda j: abs(
@@ -669,30 +664,38 @@ def find_extrema(
         )
     )
 
-    m = abs(
+    macd_extreme = abs(
         line[macd_j]
     )
 
-    h = abs(
+    histogram_extreme = abs(
         line[hist_j] - signal[hist_j]
     )
 
     if not all(
-        map(math.isfinite, (m, h))
+        map(
+            math.isfinite,
+            (
+                macd_extreme,
+                histogram_extreme
+            )
+        )
     ):
         return None
 
-    if h <= 0:
+    if histogram_extreme <= 0:
         return None
 
-    ratio = m / h
+    ratio = (
+        macd_extreme / histogram_extreme
+    )
 
     if ratio < EXTREMA_MIN_RATIO:
         return None
 
     return Extremes(
-        m,
-        h,
+        macd_extreme,
+        histogram_extreme,
         ratio,
         previous
     )
@@ -861,7 +864,7 @@ def closed_boundary(server_ms):
 
 
 # ==========================================
-# ПРОВЕРКА АКТУАЛЬНОСТИ СИГНАЛА
+# ПРОВЕРКА АКТУАЛЬНОСТИ
 # ==========================================
 
 def signal_age_minutes(close_ms):
@@ -875,8 +878,6 @@ def is_stale(close_ms):
 
     age = signal_age_minutes(close_ms)
 
-    # Сигнал старше 10 минут
-    # или некорректное будущее время
     return (
         age < -1
         or age > MAX_SIGNAL_AGE_MINUTES
@@ -884,7 +885,7 @@ def is_stale(close_ms):
 
 
 # ==========================================
-# УРОВНИ ВХОДА, ТЕЙКА И СТОПА
+# ENTRY, TAKE, STOP
 # ==========================================
 
 def make_levels(
@@ -922,8 +923,7 @@ def make_levels(
             stop = entry - risk
 
         take = (
-            entry
-            + risk * REWARD_RISK_RATIO
+            entry + risk * REWARD_RISK_RATIO
         )
 
     elif direction == "SHORT":
@@ -946,10 +946,7 @@ def make_levels(
 
             stop = entry + risk
 
-        if (
-            risk * REWARD_RISK_RATIO
-            >= entry
-        ):
+        if risk * REWARD_RISK_RATIO >= entry:
 
             risk = (
                 entry * 0.90
@@ -959,8 +956,7 @@ def make_levels(
             stop = entry + risk
 
         take = (
-            entry
-            - risk * REWARD_RISK_RATIO
+            entry - risk * REWARD_RISK_RATIO
         )
 
     else:
@@ -1018,25 +1014,40 @@ def scan_symbol(
         candles[-1].start + PERIOD_MS
     )
 
-    # Первая проверка:
-    # только создание контрольной точки
+    # Первый запуск новой монеты —
+    # синхронизация без старых сигналов
     if last_ms is None:
         return [], newest, "bootstrapped"
 
     if newest <= last_ms:
         return [], newest, "unchanged"
 
-    # НОВОЕ:
-    # Если последняя свеча уже устарела,
-    # не анализируем её для уведомления
-    if is_stale(newest):
+    # Ключевое изменение:
+    # проверяем все новые закрытые свечи,
+    # которым не более 30 минут
 
-        LOG.info(
-            "Stale candle %s: %.1f minutes",
-            symbol,
-            signal_age_minutes(newest)
+    now_ms = int(time.time() * 1000)
+
+    earliest_close = (
+        now_ms - MAX_SIGNAL_AGE_MINUTES * 60_000
+    )
+
+    eligible_indices = [
+        i
+        for i in range(
+            WARMUP_INDEX + 1,
+            len(candles)
         )
+        if (
+            candles[i].start + PERIOD_MS > last_ms
+            and candles[i].start + PERIOD_MS
+            >= earliest_close
+            and candles[i].start + PERIOD_MS
+            <= now_ms + 60_000
+        )
+    ]
 
+    if not eligible_indices:
         return [], newest, "stale"
 
     closes = [
@@ -1045,66 +1056,89 @@ def scan_symbol(
 
     line, signal = calculate_macd(closes)
 
-    # Рассматриваем только самую последнюю
-    # закрытую свечу, не старую историю
-    i = len(candles) - 1
+    alerts = []
+    filtered = 0
 
-    if i <= WARMUP_INDEX:
-        return [], newest, "no-history"
+    for i in eligible_indices:
 
-    if (
-        candles[i].start
-        - candles[i - 1].start
-        != PERIOD_MS
-    ):
-        return [], newest, "no-contiguous-bars"
+        bar_close = (
+            candles[i].start + PERIOD_MS
+        )
 
-    direction = cross_direction(
-        line[i - 1],
-        line[i]
+        if (
+            candles[i].start
+            - candles[i - 1].start
+            != PERIOD_MS
+        ):
+            continue
+
+        direction = cross_direction(
+            line[i - 1],
+            line[i]
+        )
+
+        if direction is None:
+            continue
+
+        # Сохраняем проверку экстремумов
+        extremes = find_extrema(
+            line,
+            signal,
+            i,
+            candles
+        )
+
+        if extremes is None:
+            filtered += 1
+            continue
+
+        chart_candles = tuple(
+            candles[
+                max(
+                    0,
+                    i + 1 - CHART_BARS
+                ):
+                i + 1
+            ]
+        )
+
+        levels = make_levels(
+            chart_candles,
+            direction
+        )
+
+        alerts.append(
+            Alert(
+                symbol=symbol,
+                direction=direction,
+                close_ms=bar_close,
+                old_macd=line[i - 1],
+                new_macd=line[i],
+                extremes=extremes,
+                levels=levels,
+                candles=chart_candles
+            )
+        )
+
+    LOG.debug(
+        "%s: checked=%d alerts=%d filtered=%d",
+        symbol,
+        len(eligible_indices),
+        len(alerts),
+        filtered
     )
 
-    if direction is None:
-        return [], newest, "no-cross"
-
-    # Проверяем прежний фильтр экстремумов
-    extremes = find_extrema(
-        line,
-        signal,
-        i,
-        candles
+    return (
+        alerts,
+        newest,
+        "signal"
+        if alerts
+        else (
+            "filtered"
+            if filtered
+            else "no-cross"
+        )
     )
-
-    if extremes is None:
-        return [], newest, "filtered"
-
-    chart_candles = tuple(
-        candles[
-            max(
-                0,
-                i + 1 - CHART_BARS
-            ):
-            i + 1
-        ]
-    )
-
-    levels = make_levels(
-        chart_candles,
-        direction
-    )
-
-    alert = Alert(
-        symbol=symbol,
-        direction=direction,
-        close_ms=newest,
-        old_macd=line[i - 1],
-        new_macd=line[i],
-        extremes=extremes,
-        levels=levels,
-        candles=chart_candles
-    )
-
-    return [alert], newest, "signal"
 
 
 # ==========================================
@@ -1129,7 +1163,6 @@ def render_chart(alert):
         facecolor="#000000"
     )
 
-    # Свечи
     for i, c in enumerate(bars):
 
         color = (
@@ -1166,7 +1199,7 @@ def render_chart(alert):
             )
         )
 
-    # Уровни входа, тейка, стопа
+    # Три горизонтальные линии
     for price, label, color in (
 
         (
@@ -1315,7 +1348,6 @@ def telegram_send_photo(
     alert
 ):
 
-    # Проверяем свежесть перед созданием PNG
     if is_stale(alert.close_ms):
         return False
 
@@ -1336,7 +1368,7 @@ def telegram_send_photo(
             "Generated PNG too large"
         )
 
-    # Проверяем свежесть повторно
+    # Проверяем актуальность ещё раз
     if is_stale(alert.close_ms):
         return False
 
@@ -1397,7 +1429,7 @@ def telegram_send_photo(
     except ExpiredSignal:
 
         LOG.info(
-            "Signal expired during retry: %s",
+            "Skipped expired signal: %s",
             alert.key
         )
 
@@ -1405,8 +1437,10 @@ def telegram_send_photo(
 
     if not result.get("ok"):
         raise RuntimeError(
-            f"Telegram sendPhoto failed: "
-            f"{result.get('description', '')}"
+            "Telegram sendPhoto failed: "
+            + result.get(
+                "description", ""
+            )
         )
 
     return True
@@ -1535,8 +1569,8 @@ def main():
         )
     }
 
-    # Сохраняем историю отправленных
-    # уведомлений за последние 30 дней
+    # История отправленных сигналов
+    # за последние 30 дней
     cutoff = (
         server_ms
         - 30 * 24 * 3600 * 1000
@@ -1568,7 +1602,7 @@ def main():
         max_workers=WORKERS
     ) as pool:
 
-        # Параллельное сканирование монет
+        # Параллельное сканирование
         for symbol in symbols:
 
             key = f"{symbol}|15m"
@@ -1592,7 +1626,7 @@ def main():
 
             jobs[future] = key
 
-        # Сразу обрабатываем результаты
+        # Результаты обрабатываются
         # по мере готовности каждой монеты
         for index, future in enumerate(
             concurrent.futures.as_completed(
@@ -1637,17 +1671,12 @@ def main():
 
             failed = False
 
-            # ==================================
-            # НЕМЕДЛЕННАЯ ОТПРАВКА СИГНАЛОВ
-            # ==================================
-
+            # Сразу отправляем найденные сигналы
             for alert in batch:
 
-                # Защита от повторов
                 if alert.key in sent:
                     continue
 
-                # Не отправляем старые сигналы
                 if is_stale(alert.close_ms):
 
                     stale += 1
@@ -1694,7 +1723,7 @@ def main():
 
                     continue
 
-                # Сохраняем отправленный сигнал
+                # Записываем успешную отправку
                 sent[alert.key] = alert.close_ms
 
                 save_state(state)
@@ -1702,12 +1731,12 @@ def main():
                 delivered += 1
 
                 LOG.info(
-                    "Telegram photo sent immediately: %s",
+                    "Telegram photo sent: %s",
                     alert.key
                 )
 
-            # Обновляем контрольную точку
-            # только при успешной обработке
+            # Обновляем точку обработки
+            # только при успешной отправке
             if (
                 not failed
                 and newest is not None
@@ -1726,7 +1755,6 @@ def main():
                     delivered
                 )
 
-    # Финальное сохранение
     state["updated_utc"] = (
         dt.datetime.now(
             dt.timezone.utc
